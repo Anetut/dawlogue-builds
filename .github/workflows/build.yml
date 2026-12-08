@@ -1,0 +1,101 @@
+# Builds DAWlogue for macOS and Linux from the public DAWlogue repository, without changing it.
+# Run it from the Actions tab: "Build DAWlogue" > Run workflow. The results are under "Artifacts"
+# at the bottom of the finished run.
+
+name: Build DAWlogue
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "DAWlogue commit, tag or branch to build"
+        default: "146259beb53732f56128953c86261795c758c055" # 0.31.1
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS (Apple Silicon)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: Anetut/DAWlogue
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-python@v6
+        id: python
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Install the frontend's packages
+        run: npm ci
+        working-directory: frontend
+      - name: Make a DAWlogue.app (on this build machine only)
+        run: |
+          sed -i '' 's/^COLLECT(  # noqa: F821/collected = COLLECT(  # noqa: F821/' packaging/dawlogue.spec
+          cat >> packaging/dawlogue.spec <<'EOF'
+
+          if sys.platform == "darwin":
+              BUNDLE(  # noqa: F821
+                  collected,
+                  name="DAWlogue.app",
+                  bundle_identifier="io.github.anetut.dawlogue",
+                  info_plist={"NSHighResolutionCapable": True},
+              )
+          EOF
+      - name: Build
+        env:
+          DAWLOGUE_BUILD_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: python -m tools.build_app
+      - name: Zip the app with its documents
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' dawlogue/__init__.py)
+          mkdir -p "release/DAWlogue $version"
+          cp -R dist/DAWlogue.app "release/DAWlogue $version/"
+          cp LICENSE EULA.md PRIVACY.md THIRD_PARTY_NOTICES.md "release/DAWlogue $version/"
+          ditto -c -k --keepParent "release/DAWlogue $version" "DAWlogue-$version-macOS-arm64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DAWlogue-macOS-arm64
+          path: DAWlogue-*-macOS-arm64.zip
+
+  linux:
+    name: Linux (x86-64)
+    runs-on: ubuntu-latest
+    # Debian 13 comes with Python 3.13 and WebKitGTK; the app is built against them.
+    container: debian:13
+    steps:
+      - name: Install the system packages the window needs
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates curl xz-utils binutils \
+            python3 python3-venv python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1
+      - uses: actions/checkout@v5
+        with:
+          repository: Anetut/DAWlogue
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Install the frontend's packages
+        run: npm ci
+        working-directory: frontend
+      - name: Build environment that sees the system's GTK bindings
+        run: python3 -m venv --system-site-packages build/venv
+      - name: Build
+        env:
+          DAWLOGUE_BUILD_PYTHON: /usr/bin/python3
+        run: python3 -m tools.build_app
+      - name: Pack the app folder
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' dawlogue/__init__.py)
+          mv dist/DAWlogue "dist/DAWlogue-$version"
+          tar -C dist -czf "DAWlogue-$version-linux-x86_64.tar.gz" "DAWlogue-$version"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DAWlogue-linux-x86_64
+          path: DAWlogue-*-linux-x86_64.tar.gz
